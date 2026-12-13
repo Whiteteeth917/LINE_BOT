@@ -51,6 +51,8 @@ async function backfillRange(start, end) {
 
     try {
       const rows = await fetchMarketDay(d);
+      // rows == null 只在證交所明確回覆「沒有符合條件的資料」時出現；
+      // 限流訊息、格式改版等看不懂的回應會丟出錯誤、算失敗，下次再重試，不會被寫成假日。
       if (rows == null) {
         skippedHoliday++;
         // 今天當天若還沒收盤也會回傳「查無資料」，不能當成永久假日快取，

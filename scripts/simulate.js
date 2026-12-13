@@ -28,11 +28,13 @@ Object.assign(process.env, {
 
 // ---- 攔截 LINE 回覆 ----
 const sdk = require('@line/bot-sdk');
-const pendingReplies = new Map(); // replyToken -> messages[]
+// /webhook 會先回 200 再處理事件，所以回覆是之後才到；用 replyToken 等它
+const replyWaiters = new Map(); // replyToken -> resolve(messages[])
 const pushed = []; // 排程推播（到價提醒等），網頁會輪詢取得
 
 sdk.Client.prototype.replyMessage = async function (replyToken, messages) {
-  pendingReplies.set(replyToken, Array.isArray(messages) ? messages : [messages]);
+  const resolve = replyWaiters.get(replyToken);
+  if (resolve) resolve(Array.isArray(messages) ? messages : [messages]);
 };
 sdk.Client.prototype.pushMessage = async function (to, messages) {
   if (to !== SIM_USER_ID) return; // 其他使用者（理論上不會有）一律丟掉
@@ -45,6 +47,18 @@ const jobs = require('../src/index');
 const express = require('express');
 const app = express();
 app.use(express.json());
+
+// 選股等指令第一次可能要等 Yahoo 補歷史行情，給寬鬆一點的上限；逾時就當作沒有回覆
+const REPLY_TIMEOUT_MS = 90 * 1000;
+function waitForReply(replyToken) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve([]), REPLY_TIMEOUT_MS);
+    replyWaiters.set(replyToken, (messages) => {
+      clearTimeout(timer);
+      resolve(messages);
+    });
+  });
+}
 
 async function sendToBot(event) {
   const body = JSON.stringify({ destination: 'simulator', events: [event] });
@@ -71,9 +85,10 @@ app.post('/api/send', async (req, res) => {
         message: { type: 'text', id: replyToken, text },
       };
   try {
+    const reply = waitForReply(replyToken);
     const status = await sendToBot(event);
-    const messages = pendingReplies.get(replyToken) || [];
-    pendingReplies.delete(replyToken);
+    const messages = status === 200 ? await reply : [];
+    replyWaiters.delete(replyToken);
     res.json({ status, messages });
   } catch (err) {
     res.status(500).json({ error: err.message });

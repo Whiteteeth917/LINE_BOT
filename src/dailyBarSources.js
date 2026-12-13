@@ -92,8 +92,49 @@ const SOURCES = [
   ['cnyes', fromCnyes],
 ];
 
+// ---- 暫存 ----
+// 「最近一個完整交易日」的日K在每天 14:00（SESSION_FINAL_MINUTES）之前都不會變，
+// 所以同一檔抓到後就暫存到下一個 14:00；每日推播（每人 × 每檔）與每 30 分鐘的盤中檢查都共用，
+// 不用重複打 Yahoo 等外部來源（雲端主機容易被限流）。同一檔同時被查時也共用同一次請求。
+const SHORT_MEMO_MS = 30 * 60 * 1000;
+const barMemo = new Map(); // code -> { epoch, bar, expiresAt }
+const inflight = new Map(); // code -> Promise
+
+// 目前這段「日K定案期間」的代號：今天 14:00 後是今天，之前是昨天（日曆日即可，週末多抓一次無妨）
+function completionEpoch(now = taipeiNow()) {
+  if (now.minutes >= SESSION_FINAL_MINUTES) return now.date;
+  const d = new Date(Date.UTC(+now.date.slice(0, 4), +now.date.slice(4, 6) - 1, +now.date.slice(6, 8) - 1));
+  return d.toISOString().slice(0, 10).replace(/-/g, '');
+}
+
 // 依序嘗試各來源，回傳 { date: 'YYYYMMDD', open, high, low, close, source, name? }；全部失敗丟出錯誤
 async function fetchLatestBar(code) {
+  const epoch = completionEpoch();
+  const memo = barMemo.get(code);
+  if (memo && memo.epoch === epoch && Date.now() < memo.expiresAt) return memo.bar;
+  if (inflight.has(code)) return inflight.get(code);
+
+  const p = fetchLatestBarUncached(code)
+    .then((bar) => {
+      // 拿到的就是這段期間該有的那根（例如 14:00 後拿到今天的）→ 暫存到下一個 14:00；
+      // 比較舊的（週末、休市，或來源還沒更新今天那根）→ 只暫存一小段時間，之後再確認有沒有更新
+      const expiresAt = bar.date >= epoch ? Infinity : Date.now() + SHORT_MEMO_MS;
+      barMemo.set(code, { epoch, bar, expiresAt });
+      return bar;
+    })
+    .finally(() => inflight.delete(code));
+  inflight.set(code, p);
+  return p;
+}
+
+// 測試用：清掉暫存與冷卻狀態
+function resetForTests() {
+  barMemo.clear();
+  inflight.clear();
+  failedAt.clear();
+}
+
+async function fetchLatestBarUncached(code) {
   const errors = [];
   let skipped = 0;
   for (const [name, fn] of SOURCES) {
@@ -117,4 +158,6 @@ async function fetchLatestBar(code) {
   throw new Error('查無資料');
 }
 
-module.exports = { fetchLatestBar, latestCompletedBar, isCompletedBarDate, taipeiNow, taipeiDateOf };
+module.exports = {
+  fetchLatestBar, latestCompletedBar, isCompletedBarDate, taipeiNow, taipeiDateOf, completionEpoch, resetForTests,
+};
